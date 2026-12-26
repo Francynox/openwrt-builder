@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import subprocess
 from unittest.mock import patch
@@ -17,7 +18,7 @@ class TestCli:
         with pytest.raises(SystemExit) as exc:
             main(["--version"])
         assert exc.value.code == 0
-        assert "1.0.0" in capsys.readouterr().out
+        assert importlib.metadata.version("openwrt-builder") in capsys.readouterr().out
 
     def test_verbose_and_quiet_mutually_exclusive(self):
         with pytest.raises(SystemExit) as exc:
