@@ -17,7 +17,7 @@ Define your firmware configuration in YAML, and the builder handles SDK download
 
 ## Prerequisites & Installation
 
-- **Python 3.10+**
+- **Python 3.11+**
 - **Docker**
 
 ### Install from PyPI
