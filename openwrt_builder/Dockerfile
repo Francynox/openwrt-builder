@@ -21,7 +21,6 @@ RUN --mount=type=cache,target=/var/cache/apt \
     python3 \
     python3-setuptools \
     locales \
-    python3-yaml \
     zstd \
     qemu-utils
 

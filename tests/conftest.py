@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from unittest.mock import MagicMock
-
 import pytest
+
+from openwrt_builder.config import BuildConfig
 
 
 @pytest.fixture
@@ -25,6 +25,7 @@ def sample_full_config():
         "arch": "64",
         "image_profile": "generic",
         "version": "25.12.5",
+        "image_tag": "custom-tag",
         "packages": ["curl", "nano"],
         "extra_packages": ["https://example.com/my-pkg.apk"],
         "layers": ["layers/example"],
@@ -49,33 +50,28 @@ def tmp_workspace(tmp_path):
     (tmp_path / "output").mkdir()
     (tmp_path / "configs").mkdir()
     (tmp_path / "layers" / "example" / "etc").mkdir(parents=True)
+    (tmp_path / "layers" / "example" / "etc" / "test").write_text("hello")
+    (tmp_path / "layers" / "demo" / "etc").mkdir(parents=True)
+    (tmp_path / "layers" / "demo" / "etc" / "demo").write_text("demo")
     return tmp_path
 
 
 @pytest.fixture
-def mock_build_config(tmp_workspace):
-    from openwrt_builder.config import BuildConfig, ProfileConfig
-
-    config = MagicMock(spec=BuildConfig)
-    config.target = "x86"
-    config.arch = "64"
-    config.name = "demo"
-    config.version = "25.12.5"
-    config.config_path = tmp_workspace / "config.yaml"
-    config.image_profile = "generic"
-    config.image_tag = None
-    config.packages = []
-    config.extra_packages = []
-    config.permissions = []
-    config.qemu = False
-    config.mod_partsize = False
-    config.partition_size = None
-    config.get_combined_layers = MagicMock(return_value=[])
-
-    demo_profile = MagicMock(spec=ProfileConfig)
-    demo_profile.name = "demo"
-    demo_profile.layers = []
-    demo_profile.permissions = []
-
-    config.profiles = {"demo": demo_profile}
-    return config
+def sample_build_config(tmp_workspace):
+    return BuildConfig.from_dict(
+        {
+            "name": "demo",
+            "target": "x86",
+            "arch": "64",
+            "image_profile": "generic",
+            "version": "25.12.5",
+            "packages": ["curl"],
+            "layers": ["layers/example"],
+            "profiles": {
+                "demo": {"layers": ["layers/demo"]},
+                "demo2": None,
+            },
+        },
+        workspace_root=tmp_workspace,
+        check_exists=True,
+    )

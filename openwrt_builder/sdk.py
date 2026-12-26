@@ -2,29 +2,30 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import re
+import os
 from pathlib import Path
+from types import TracebackType
 
 import requests
 from requests.adapters import HTTPAdapter
-from tqdm import tqdm
+from rich.console import Console
+from rich.progress import BarColumn, DownloadColumn, Progress, TextColumn, TimeRemainingColumn, TransferSpeedColumn
 from urllib3.util import Retry
 
-logger = logging.getLogger("SdkManager")
+from openwrt_builder.config import validate_safe_name
+from openwrt_builder.internal import SDK_CACHE_RELPATH
 
-_SAFE_COMPONENT = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
+logger = logging.getLogger(__name__)
 
-
-def _validate_component(value: str, name: str) -> None:
-    """Validate that a URL path component is safe (no path traversal, no injection)."""
-    if not _SAFE_COMPONENT.match(value):
-        raise ValueError(f"Invalid {name}: '{value}' — must be alphanumeric with hyphens/dots/underscores only")
+SDK_EXTENSIONS = ("tar.zst", "tar.xz")
 
 
 class SdkManager:
-    def __init__(self, workspace_root: str | Path | None = None) -> None:
-        self.root = Path(workspace_root).resolve() if workspace_root else Path.cwd()
+    def __init__(self, workspace_root: str | Path | None = None, console: Console | None = None) -> None:
+        self.root = Path(workspace_root).resolve() if workspace_root else Path.cwd().resolve()
         self.build_dir = self.root / "build"
+        self.sdk_cache_dir = self.root / SDK_CACHE_RELPATH
+        self.console = console
 
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": "Mozilla/5.0"})
@@ -37,33 +38,53 @@ class SdkManager:
         )
         self.session.mount("https://", HTTPAdapter(max_retries=retries))
 
+    def close(self) -> None:
+        self.session.close()
+
+    def __enter__(self) -> SdkManager:
+        return self
+
+    def __exit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        _exc_val: BaseException | None,
+        _exc_tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
     def download_file(self, url: str, filepath: Path, *, timeout: int = 120) -> None:
+        part_path = filepath.with_name(f"{filepath.name}.part")
         try:
             with self.session.get(url, stream=True, timeout=timeout) as r:
                 r.raise_for_status()
                 total_size = int(r.headers.get("content-length", 0))
                 with (
-                    open(filepath, "wb") as f,
-                    tqdm(
-                        desc=f"  {filepath.name}",
-                        total=total_size,
-                        unit="B",
-                        unit_scale=True,
-                        unit_divisor=1024,
-                        miniters=1,
-                        leave=False,
-                    ) as bar,
+                    open(part_path, "wb") as f,
+                    Progress(
+                        TextColumn("  [bold blue]{task.description}"),
+                        BarColumn(),
+                        DownloadColumn(),
+                        TransferSpeedColumn(),
+                        TimeRemainingColumn(),
+                        console=self.console,
+                        transient=True,
+                    ) as progress,
                 ):
+                    task_id = progress.add_task(filepath.name, total=total_size or None)
                     for chunk in r.iter_content(chunk_size=65536):
                         if chunk:
                             f.write(chunk)
-                            bar.update(len(chunk))
+                            progress.update(task_id, advance=len(chunk))
+            os.replace(part_path, filepath)
         except BaseException:
-            filepath.unlink(missing_ok=True)
+            part_path.unlink(missing_ok=True)
             raise
 
-    def fetch_checksums(self, base_url: str) -> dict[str, str]:
-        """Fetch and parse sha256sums from an OpenWrt release directory."""
+    def fetch_checksums(self, base_url: str) -> dict[str, str] | None:
+        """Fetch and parse sha256sums from an OpenWrt release directory.
+
+        Returns None when the remote checksums file cannot be retrieved.
+        """
         checksums_url = f"{base_url}/sha256sums"
         try:
             r = self.session.get(checksums_url, timeout=15)
@@ -71,9 +92,9 @@ class SdkManager:
             content = r.text
         except Exception as e:
             logger.warning(f"Could not fetch checksums from {checksums_url}: {e}")
-            return {}
+            return None
 
-        result = {}
+        result: dict[str, str] = {}
         for line in content.strip().splitlines():
             parts = line.split()
             if len(parts) == 2:
@@ -109,8 +130,8 @@ class SdkManager:
             raise RuntimeError(f"Failed to fetch latest OpenWrt version from upstream: {e}") from e
 
     def _resolve_url_and_prefix(self, version: str, target: str, arch: str) -> tuple[str, str, str]:
-        _validate_component(target, "target")
-        _validate_component(arch, "arch")
+        validate_safe_name(target, "target")
+        validate_safe_name(arch, "arch")
         resolved_version = self.get_latest_version() if version == "latest" else version
         base_url = (
             f"https://downloads.openwrt.org/snapshots/targets/{target}/{arch}"
@@ -121,36 +142,40 @@ class SdkManager:
         return resolved_version, base_url, filename_prefix
 
     def _find_cached_sdk(
-        self, sdk_cache_dir: Path, filename_prefix: str, checksums: dict[str, str], verify: bool
+        self,
+        filename_prefix: str,
+        checksums: dict[str, str] | None,
     ) -> str | None:
-        for ext in ["tar.zst", "tar.xz"]:
-            filepath = sdk_cache_dir / f"{filename_prefix}.{ext}"
-            if filepath.exists():
-                if verify:
-                    expected = checksums.get(filepath.name)
-                    if expected:
-                        try:
-                            self.verify_checksum(filepath, expected)
-                            return ext
-                        except Exception as e:
-                            logger.warning(f"Cached file checksum mismatch/error: {e}. Re-downloading...")
-                            filepath.unlink(missing_ok=True)
-                    else:
-                        logger.warning(f"No checksum found for cached {filepath.name}. Re-downloading...")
-                        filepath.unlink(missing_ok=True)
-                else:
-                    return ext
+        for ext in SDK_EXTENSIONS:
+            tarball_name = f"{filename_prefix}.{ext}"
+            filepath = self.sdk_cache_dir / tarball_name
+            if not filepath.exists():
+                continue
+            if checksums is None:
+                return tarball_name
+            expected = checksums.get(tarball_name)
+            if expected:
+                try:
+                    self.verify_checksum(filepath, expected)
+                    return tarball_name
+                except Exception as e:
+                    logger.warning(f"Cached file checksum mismatch: {e}. Re-downloading...")
+            else:
+                logger.warning(f"Cached {tarball_name} not listed in remote sha256sums; checking upstream...")
         return None
 
     def _resolve_active_extension(
-        self, base_url: str, filename_prefix: str, checksums: dict[str, str], verify: bool
+        self,
+        base_url: str,
+        filename_prefix: str,
+        checksums: dict[str, str] | None,
     ) -> str:
-        if verify:
-            for ext in ["tar.zst", "tar.xz"]:
+        if checksums:
+            for ext in SDK_EXTENSIONS:
                 if f"{filename_prefix}.{ext}" in checksums:
                     return ext
 
-        for ext in ["tar.zst", "tar.xz"]:
+        for ext in SDK_EXTENSIONS:
             check_url = f"{base_url}/{filename_prefix}.{ext}"
             try:
                 r = self.session.head(check_url, timeout=10)
@@ -164,36 +189,40 @@ class SdkManager:
     def fetch_sdk(self, version: str, target: str, arch: str, *, verify: bool = True) -> str:
         """Resolves extension and downloads the ImageBuilder archive exactly once on the host."""
         resolved_version, base_url, filename_prefix = self._resolve_url_and_prefix(version, target, arch)
+        self.sdk_cache_dir.mkdir(parents=True, exist_ok=True)
 
-        sdk_cache_dir = self.build_dir / "sdk-cache"
-        sdk_cache_dir.mkdir(parents=True, exist_ok=True)
+        checksums: dict[str, str] | None = None
+        if verify:
+            checksums = self.fetch_checksums(base_url)
+            if checksums is None:
+                raise RuntimeError(
+                    f"Could not fetch remote sha256sums from {base_url}. "
+                    "Re-run with --no-verify to skip verification or use a cached SDK offline."
+                )
 
-        checksums = self.fetch_checksums(base_url) if verify else {}
-
-        chosen_ext = None
         if resolved_version != "snapshot":
-            chosen_ext = self._find_cached_sdk(sdk_cache_dir, filename_prefix, checksums, verify)
+            cached = self._find_cached_sdk(filename_prefix, checksums)
+            if cached is not None:
+                return cached
 
-        if not chosen_ext:
-            chosen_ext = self._resolve_active_extension(base_url, filename_prefix, checksums, verify)
-
+        chosen_ext = self._resolve_active_extension(base_url, filename_prefix, checksums)
         tarball_name = f"{filename_prefix}.{chosen_ext}"
-        filepath = sdk_cache_dir / tarball_name
+        filepath = self.sdk_cache_dir / tarball_name
+
+        expected_hash: str | None = None
+        if checksums is not None:
+            expected_hash = checksums.get(tarball_name)
+            if not expected_hash:
+                raise RuntimeError(f"Verification enabled but no checksum available for {tarball_name}")
 
         if resolved_version == "snapshot" and filepath.exists():
             logger.info("Refreshing stale snapshot ImageBuilder archive...")
-            filepath.unlink()
 
-        if not filepath.exists():
-            url = f"{base_url}/{tarball_name}"
-            logger.info(f"Downloading ImageBuilder target artifact: {tarball_name}")
-            self.download_file(url, filepath, timeout=300)
+        url = f"{base_url}/{tarball_name}"
+        logger.info(f"Downloading ImageBuilder target artifact: {tarball_name}")
+        self.download_file(url, filepath, timeout=300)
 
-            if verify:
-                expected = checksums.get(tarball_name)
-                if expected:
-                    self.verify_checksum(filepath, expected)
-                else:
-                    raise RuntimeError(f"Verification enabled but no checksum available for {tarball_name}")
+        if expected_hash is not None:
+            self.verify_checksum(filepath, expected_hash)
 
         return tarball_name

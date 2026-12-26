@@ -6,32 +6,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import requests
 
-from openwrt_builder.sdk import SdkManager, _validate_component
-
-# -- _validate_component ------------------------------------------------------
-
-
-class TestValidateComponent:
-    @pytest.mark.parametrize("val", ["x86", "64", "ramips", "mt7621", "ath79", "mediatek", "filogic"])
-    def test_valid_components(self, val):
-        _validate_component(val, "target")
-
-    def test_path_traversal_rejected(self):
-        with pytest.raises(ValueError, match="Invalid target"):
-            _validate_component("../etc", "target")
-
-    def test_slash_injection_rejected(self):
-        with pytest.raises(ValueError, match="Invalid arch"):
-            _validate_component("64/../../passwd", "arch")
-
-    def test_empty_rejected(self):
-        with pytest.raises(ValueError, match="Invalid target"):
-            _validate_component("", "target")
-
-    def test_space_rejected(self):
-        with pytest.raises(ValueError, match="Invalid"):
-            _validate_component("x86 64", "target")
-
+from openwrt_builder.sdk import SdkManager
 
 # -- verify_checksum ---------------------------------------------------------
 
@@ -71,16 +46,17 @@ class TestFetchChecksums:
         with patch("requests.Session.get", return_value=mock_response):
             result = manager.fetch_checksums("https://downloads.openwrt.org/releases/25.12.5/targets/x86/64")
 
+        assert result is not None
         assert result["openwrt-imagebuilder-25.12.5-x86-64.Linux-x86_64.tar.zst"] == "abc123def456"
         assert result["openwrt-imagebuilder-25.12.5-x86-64.Linux-x86_64.tar.xz"] == "789xyz000111"
 
-    def test_network_failure_returns_empty(self, tmp_workspace):
+    def test_network_failure_returns_none(self, tmp_workspace):
         manager = SdkManager(workspace_root=tmp_workspace)
 
         with patch("requests.Session.get", side_effect=requests.RequestException("network error")):
             result = manager.fetch_checksums("https://example.com")
 
-        assert result == {}
+        assert result is None
 
     def test_handles_no_star_prefix(self, tmp_workspace):
         manager = SdkManager(workspace_root=tmp_workspace)
@@ -93,7 +69,7 @@ class TestFetchChecksums:
         with patch("requests.Session.get", return_value=mock_response):
             result = manager.fetch_checksums("https://example.com")
 
-        assert result["filename.tar.zst"] == "abc123"
+        assert result == {"filename.tar.zst": "abc123"}
 
 
 # -- get_latest_version -------------------------------------------------------
@@ -113,8 +89,7 @@ class TestGetLatestVersion:
 
         assert result == "25.12.5"
 
-    @patch("time.sleep")
-    def test_network_failure_raises_runtime(self, mock_sleep, tmp_workspace):
+    def test_network_failure_raises_runtime(self, tmp_workspace):
         manager = SdkManager(workspace_root=tmp_workspace)
 
         with (
@@ -129,7 +104,6 @@ class TestGetLatestVersion:
 
 class TestFetchSdk:
     def _mock_head_success(self):
-        """Create a mock that succeeds for HEAD requests."""
         mock = MagicMock()
         mock.raise_for_status = MagicMock()
         return mock
@@ -162,12 +136,12 @@ class TestFetchSdk:
 
     def test_invalid_target_rejected(self, tmp_workspace):
         manager = SdkManager(workspace_root=tmp_workspace)
-        with pytest.raises(ValueError, match="Invalid target"):
+        with pytest.raises(ValueError, match="Invalid 'target'"):
             manager.fetch_sdk("25.12.5", "../etc", "64")
 
     def test_invalid_arch_rejected(self, tmp_workspace):
         manager = SdkManager(workspace_root=tmp_workspace)
-        with pytest.raises(ValueError, match="Invalid arch"):
+        with pytest.raises(ValueError, match="Invalid 'arch'"):
             manager.fetch_sdk("25.12.5", "x86", "64/../../etc")
 
     def test_cached_sdk_skips_download(self, tmp_workspace):
@@ -185,7 +159,40 @@ class TestFetchSdk:
             result = manager.fetch_sdk("25.12.5", "x86", "64")
 
         mock_dl.assert_not_called()
-        assert result == "openwrt-imagebuilder-25.12.5-x86-64.Linux-x86_64.tar.zst"
+        assert result == cached_file.name
+
+    def test_cached_sdk_preserved_when_checksums_unreachable(self, tmp_workspace):
+        manager = SdkManager(workspace_root=tmp_workspace)
+
+        cached_file = tmp_workspace / "build" / "sdk-cache" / "openwrt-imagebuilder-25.12.5-x86-64.Linux-x86_64.tar.zst"
+        cached_file.write_bytes(b"valid cached sdk")
+
+        with (
+            patch.object(manager, "download_file") as mock_dl,
+            patch.object(manager, "fetch_checksums", return_value=None),
+            pytest.raises(RuntimeError, match="Could not fetch remote sha256sums"),
+        ):
+            manager.fetch_sdk("25.12.5", "x86", "64", verify=True)
+
+        mock_dl.assert_not_called()
+        assert cached_file.exists()
+        assert cached_file.read_bytes() == b"valid cached sdk"
+
+    def test_cached_sdk_works_offline_with_no_verify(self, tmp_workspace):
+        manager = SdkManager(workspace_root=tmp_workspace)
+
+        cached_file = tmp_workspace / "build" / "sdk-cache" / "openwrt-imagebuilder-25.12.5-x86-64.Linux-x86_64.tar.zst"
+        cached_file.write_bytes(b"valid cached sdk")
+
+        with (
+            patch.object(manager, "download_file") as mock_dl,
+            patch.object(manager, "fetch_checksums") as mock_cs,
+        ):
+            result = manager.fetch_sdk("25.12.5", "x86", "64", verify=False)
+
+        assert result == cached_file.name
+        mock_dl.assert_not_called()
+        mock_cs.assert_not_called()
 
     def test_cached_sdk_verification_failure_redownloads(self, tmp_workspace):
         manager = SdkManager(workspace_root=tmp_workspace)
@@ -205,7 +212,7 @@ class TestFetchSdk:
             result = manager.fetch_sdk("25.12.5", "x86", "64")
 
         mock_dl.assert_called_once()
-        assert result == "openwrt-imagebuilder-25.12.5-x86-64.Linux-x86_64.tar.zst"
+        assert result == cached_file.name
         assert cached_file.read_bytes() == b"fresh content"
 
     def test_snapshot_always_redownloads(self, tmp_workspace):
@@ -225,50 +232,73 @@ class TestFetchSdk:
 
         mock_dl.assert_called_once()
 
-    def test_verification_fails_if_checksum_missing(self, tmp_workspace):
+    def test_verification_fails_before_download_if_checksum_missing(self, tmp_workspace):
         manager = SdkManager(workspace_root=tmp_workspace)
 
         with (
-            patch.object(manager, "download_file"),
+            patch.object(manager, "download_file") as mock_dl,
             patch.object(manager, "fetch_checksums", return_value={}),
             patch("requests.Session.head", return_value=self._mock_head_success()),
             pytest.raises(RuntimeError, match="Verification enabled but no checksum available"),
         ):
             manager.fetch_sdk("25.12.5", "x86", "64", verify=True)
 
-    def test_checksum_verified_on_download(self, tmp_workspace):
+        mock_dl.assert_not_called()
+
+    def test_verification_fails_before_download_if_checksums_unreachable(self, tmp_workspace):
         manager = SdkManager(workspace_root=tmp_workspace)
 
+        with (
+            patch.object(manager, "download_file") as mock_dl,
+            patch.object(manager, "fetch_checksums", return_value=None),
+            pytest.raises(RuntimeError, match="Could not fetch remote sha256sums"),
+        ):
+            manager.fetch_sdk("25.12.5", "x86", "64", verify=True)
+
+        mock_dl.assert_not_called()
+
+    def test_cached_sdk_unlisted_in_checksums_fails_when_verify_enabled(self, tmp_workspace):
+        manager = SdkManager(workspace_root=tmp_workspace)
+
+        cached_file = tmp_workspace / "build" / "sdk-cache" / "openwrt-imagebuilder-25.12.5-x86-64.Linux-x86_64.tar.zst"
+        cached_file.write_bytes(b"unverified cached sdk")
+
+        with (
+            patch.object(manager, "download_file") as mock_dl,
+            patch.object(manager, "fetch_checksums", return_value={"other-file.tar.zst": "abc123"}),
+            patch("requests.Session.head", return_value=self._mock_head_success()),
+            pytest.raises(RuntimeError, match="Verification enabled but no checksum available"),
+        ):
+            manager.fetch_sdk("25.12.5", "x86", "64", verify=True)
+
+        mock_dl.assert_not_called()
+
+    def test_checksum_verified_on_download(self, tmp_workspace):
+        manager = SdkManager(workspace_root=tmp_workspace)
         checksums = {"openwrt-imagebuilder-25.12.5-x86-64.Linux-x86_64.tar.zst": "abc123"}
 
         with (
             patch.object(manager, "download_file"),
             patch.object(manager, "fetch_checksums", return_value=checksums),
             patch.object(manager, "verify_checksum") as mock_verify,
-            patch("requests.Session.head", return_value=self._mock_head_success()),
         ):
             manager.fetch_sdk("25.12.5", "x86", "64", verify=True)
 
         mock_verify.assert_called_once()
 
-    def test_no_verify_skips_checksum(self, tmp_workspace):
+    def test_context_manager_closes_session(self, tmp_workspace):
         manager = SdkManager(workspace_root=tmp_workspace)
-
-        with (
-            patch.object(manager, "download_file"),
-            patch.object(manager, "fetch_checksums") as mock_cs,
-            patch("requests.Session.head", return_value=self._mock_head_success()),
-        ):
-            manager.fetch_sdk("25.12.5", "x86", "64", verify=False)
-
-        mock_cs.assert_not_called()
+        with patch.object(manager.session, "close") as mock_close:
+            with manager:
+                pass
+            mock_close.assert_called_once()
 
 
 # -- download_file ------------------------------------------------------------
 
 
 class TestDownloadFile:
-    def test_successful_download(self, tmp_workspace):
+    def test_successful_atomic_download(self, tmp_workspace):
         manager = SdkManager(workspace_root=tmp_workspace)
         filepath = tmp_workspace / "test-download.bin"
         content = b"file content here"
@@ -284,8 +314,9 @@ class TestDownloadFile:
             manager.download_file("https://example.com/file", filepath)
 
         assert filepath.read_bytes() == content
+        assert not (tmp_workspace / "test-download.bin.part").exists()
 
-    def test_failure_cleans_up(self, tmp_workspace):
+    def test_failure_cleans_up_part_file(self, tmp_workspace):
         manager = SdkManager(workspace_root=tmp_workspace)
         filepath = tmp_workspace / "failed-download.bin"
 
@@ -296,3 +327,4 @@ class TestDownloadFile:
             manager.download_file("https://example.com/file", filepath)
 
         assert not filepath.exists()
+        assert not (tmp_workspace / "failed-download.bin.part").exists()

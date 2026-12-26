@@ -59,7 +59,7 @@ qemu: false
 # later layers override earlier ones if files overlap.
 layers:
   - layers/global
-  - layers/my-global-conf/main.conf
+  - layers/my-global-conf
 
 # File permission overrides applied after all layers are merged.
 # Global permissions apply to ALL profiles.

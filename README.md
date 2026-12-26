@@ -8,9 +8,9 @@ Define your firmware configuration in YAML, and the builder handles SDK download
 
 ## Features
 
-- **YAML-driven configuration** — declarative firmware profiles with packages, layers, and permissions
+- **YAML-driven configuration** — declarative firmware profiles with strict Pydantic validation and JSON Schema export
 - **Layer merging system** — overlay-style filesystem layers applied globally and per-profile
-- **Parallel builds** — build multiple profiles concurrently with `--parallel`
+- **Parallel builds** — build multiple profiles concurrently with `--parallel` or `--jobs` / `-j`
 - **SDK caching & validation** — downloads once, verifies integrity via SHA256
 - **Extra packages** — inject local `.ipk`/`.apk` files or download URLs
 - **Partition sizing & QEMU** — customize disk layouts and auto-generate VM images (x86)
@@ -18,7 +18,7 @@ Define your firmware configuration in YAML, and the builder handles SDK download
 ## Prerequisites & Installation
 
 - **Python 3.10+**
-- **Docker & Docker Compose**
+- **Docker**
 
 ### Install from PyPI
 
@@ -70,6 +70,27 @@ To see all options, use the `--help` flag:
 openwrt-builder --help
 # or
 python -m openwrt_builder --help
+```
+
+### Commands
+
+```bash
+# Build all profiles (or a single one with --profile)
+openwrt-builder build --config configs/example.yaml [--profile demo] [--parallel | -j 2] [--dry-run] [--no-verify]
+
+# Validate YAML schema, layers, local extra packages, and permission targets
+openwrt-builder check --config configs/example.yaml
+
+# Remove build cache and output (or selectively with --output / --cache)
+openwrt-builder clean [--output] [--cache]
+
+# Export JSON Schema for editor autocomplete/validation (e.g. yaml-language-server)
+openwrt-builder schema [-o openwrt-builder.schema.json]
+```
+
+To enable live YAML validation in editors supporting `yaml-language-server` (VS Code, Neovim, JetBrains), export the schema and add this header to your config file:
+```yaml
+# yaml-language-server: $schema=../openwrt-builder.schema.json
 ```
 
 ## Configuration Reference
