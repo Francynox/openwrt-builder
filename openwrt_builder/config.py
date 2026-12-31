@@ -18,7 +18,7 @@ from pydantic import (
     model_validator,
 )
 
-from openwrt_builder.internal import EXTRA_PACKAGE_SUFFIXES, BuildSpec
+from openwrt_builder.internal import DEFAULT_MIRROR, EXTRA_PACKAGE_SUFFIXES, BuildSpec
 
 SAFE_NAME_REGEX = r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$"
 VERSION_REGEX = r"^(latest|snapshot|\d+\.\d+\.\d+(-rc\d+)?)$"
@@ -118,6 +118,36 @@ def _normalize_layer_path(path: str) -> str:
     return _validate_relative_path(path, "Layer path", "the workspace root")
 
 
+def validate_mirror_url(url: str) -> str:
+    """Validate and normalize an OpenWrt HTTPS mirror base URL."""
+    stripped = url.strip()
+    if not stripped:
+        raise ValueError("Mirror URL must not be empty")
+    if any(ch.isspace() for ch in stripped):
+        raise ValueError(f"Mirror URL must not contain whitespace: {url}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in stripped):
+        raise ValueError(f"Mirror URL must not contain control characters: {url}")
+    parsed = urlparse(stripped)
+    if parsed.scheme == "http":
+        raise ValueError(f"Insecure HTTP URL not allowed for mirror: {url}. Use HTTPS.")
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError(f"Mirror URL must be a valid HTTPS URL (e.g. '{DEFAULT_MIRROR}'): {url}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Mirror URL must not contain embedded credentials")
+    if parsed.params or parsed.query or parsed.fragment:
+        raise ValueError(f"Mirror URL must not contain query parameters or fragments: {url}")
+    try:
+        port = parsed.port
+    except ValueError as e:
+        raise ValueError(f"Mirror URL has an invalid port: {url}") from e
+    if port == 0:
+        raise ValueError(f"Mirror URL has an invalid port: {url}")
+    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    netloc = f"{host}:{port}" if port is not None and port != 443 else host
+    normalized_path = parsed.path.rstrip("/")
+    return f"https://{netloc}{normalized_path}"
+
+
 def _validate_extra_package(item: str) -> str:
     if not item:
         raise ValueError("Extra package entry must not be empty")
@@ -145,6 +175,12 @@ OctalMode = Annotated[StrictStr, BeforeValidator(_ensure_mode_str), Field(patter
 RootfsPath = Annotated[StrictStr, AfterValidator(_validate_rootfs_path)]
 LayerPath = Annotated[StrictStr, AfterValidator(_normalize_layer_path)]
 ExtraPackage = Annotated[StrictStr, AfterValidator(_validate_extra_package)]
+MIRROR_URL_SCHEMA_PATTERN = r"^https://[^\s/?#;]+(?:/[^\s?#;]*)?$"
+MirrorUrl = Annotated[
+    StrictStr,
+    AfterValidator(validate_mirror_url),
+    Field(json_schema_extra={"format": "uri", "pattern": MIRROR_URL_SCHEMA_PATTERN}),
+]
 YamlList = Annotated[list[_T], BeforeValidator(_none_to_empty_list)]
 
 
@@ -182,6 +218,10 @@ class BuildConfig(BaseModel):
     arch: SafeName = Field(description="Target architecture/subtarget (e.g. '64', 'filogic', 'mt7621').")
     image_profile: SafeName = Field(description="OpenWrt ImageBuilder device profile (e.g. 'generic').")
     version: VersionStr = Field(default="latest", description="OpenWrt release ('25.12.5'), 'latest', or 'snapshot'.")
+    mirror: MirrorUrl | None = Field(
+        default=None,
+        description=f"Optional OpenWrt HTTPS mirror base URL (defaults to '{DEFAULT_MIRROR}').",
+    )
     image_tag: SafeName | None = Field(default=None, description="Optional EXTRA_IMAGE_NAME tag for output filenames.")
     packages: YamlList[StrictStr] = Field(default_factory=list, description="Packages to include or exclude ('-pkg').")
     extra_packages: YamlList[ExtraPackage] = Field(
@@ -306,7 +346,10 @@ class BuildConfig(BaseModel):
         profile_name: str,
         tarball_name: str,
         firmware_dir: str,
+        *,
         extra_packages_dir: str | None = None,
+        mirror: str | None = None,
+        pkg_cache_dir: str | None = None,
     ) -> BuildSpec:
         if profile_name not in self.profiles:
             raise ValueError(f"Profile '{profile_name}' not found in config")
@@ -318,6 +361,8 @@ class BuildConfig(BaseModel):
             tarball_name=tarball_name,
             firmware_dir=firmware_dir,
             extra_packages_dir=extra_packages_dir,
+            mirror=mirror if mirror is not None else self.mirror,
+            pkg_cache_dir=pkg_cache_dir,
             packages=list(self.packages),
             layers=self.get_combined_layers(profile_name),
             permissions=[rule.model_dump() for rule in self.get_combined_permissions(profile_name)],

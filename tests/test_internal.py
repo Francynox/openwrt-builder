@@ -6,6 +6,7 @@ import io
 import json
 import stat
 import subprocess
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -260,6 +261,118 @@ class TestFilesystemTransforms:
 
         assert not (tmp_path / "qemu" / "openwrt.img").exists()
 
+    def test_apply_mirror_rewrites_apk_and_opkg_repositories(self, tmp_path):
+        apk_repo = tmp_path / "repositories"
+        apk_repo.write_text(
+            "https://downloads.openwrt.org/releases/25.12.7/packages/x86_64/base/packages.adb\n"
+            "https://downloads.openwrt.org/releases/25.12.7/packages/x86_64/routing/packages.adb\n"
+        )
+        opkg_repo = tmp_path / "repositories.conf"
+        opkg_repo.write_text(
+            "src/gz openwrt_base https://downloads.openwrt.org/releases/24.10.0/packages/x86_64/base\n"
+        )
+
+        InternalBuilder.apply_mirror("https://openwrt.mirror.garr.it/openwrt/", tmp_path)
+
+        assert apk_repo.read_text() == (
+            "https://openwrt.mirror.garr.it/openwrt/releases/25.12.7/packages/x86_64/base/packages.adb\n"
+            "https://openwrt.mirror.garr.it/openwrt/releases/25.12.7/packages/x86_64/routing/packages.adb\n"
+        )
+        assert opkg_repo.read_text() == (
+            "src/gz openwrt_base https://openwrt.mirror.garr.it/openwrt/releases/24.10.0/packages/x86_64/base\n"
+        )
+
+    def test_apply_mirror_noop_for_default_or_none(self, tmp_path):
+        apk_repo = tmp_path / "repositories"
+        original = "https://downloads.openwrt.org/releases/25.12.7/packages/x86_64/base/packages.adb\n"
+        apk_repo.write_text(original)
+
+        InternalBuilder.apply_mirror(None, tmp_path)
+        InternalBuilder.apply_mirror("https://downloads.openwrt.org/", tmp_path)
+        assert apk_repo.read_text() == original
+
+    def test_apply_mirror_warns_when_no_urls_rewritten(self, tmp_path, caplog):
+        apk_repo = tmp_path / "repositories"
+        apk_repo.write_text("https://downloads.openwrt.org.evil.com/releases/25.12.7/packages.adb\n")
+
+        with caplog.at_level("WARNING"):
+            InternalBuilder.apply_mirror("https://openwrt.mirror.garr.it/openwrt", tmp_path)
+
+        assert apk_repo.read_text() == "https://downloads.openwrt.org.evil.com/releases/25.12.7/packages.adb\n"
+        assert "no 'https://downloads.openwrt.org/' URLs were found" in caplog.text
+
+    def test_pkg_cache_stage_and_sync_preserves_files_and_skips_temp_or_empty(self, tmp_path):
+        cache_dir = tmp_path / "pkg-cache"
+        cache_dir.mkdir()
+        (cache_dir / "existing.apk").write_bytes(b"cached-pkg")
+        (cache_dir / ".lock").write_text("")
+        (cache_dir / ".DS_Store").write_bytes(b"junk")
+        (cache_dir / ".tmp.deadbeef.orphan.apk").write_bytes(b"stale")
+        (cache_dir / ".hidden").mkdir()
+        (cache_dir / ".hidden" / "ignored.apk").write_bytes(b"hidden")
+
+        staged_dir = tmp_path / "staged-dl"
+        InternalBuilder._stage_pkg_cache(cache_dir, staged_dir)
+        assert (staged_dir / "existing.apk").read_bytes() == b"cached-pkg"
+        assert not (staged_dir / ".lock").exists()
+        assert not (staged_dir / ".DS_Store").exists()
+        assert not (staged_dir / ".tmp.deadbeef.orphan.apk").exists()
+        assert not (staged_dir / ".hidden").exists()
+
+        (staged_dir / "new.apk").write_bytes(b"new-pkg")
+        (staged_dir / "nested").mkdir()
+        (staged_dir / "nested" / "index.adb").write_bytes(b"idx")
+        (staged_dir / "empty.apk").write_bytes(b"")
+        (staged_dir / "partial.apk.part").write_bytes(b"incomplete")
+        (staged_dir / ".apk-temp-123").write_bytes(b"hidden-temp")
+        (staged_dir / ".hidden_dir").mkdir()
+        (staged_dir / ".hidden_dir" / "temp.apk").write_bytes(b"hidden-dir-file")
+
+        InternalBuilder._sync_pkg_cache(staged_dir, cache_dir)
+        assert (cache_dir / "new.apk").read_bytes() == b"new-pkg"
+        assert (cache_dir / "nested" / "index.adb").read_bytes() == b"idx"
+        assert not (cache_dir / "empty.apk").exists()
+        assert not (cache_dir / "partial.apk.part").exists()
+        assert not (cache_dir / ".apk-temp-123").exists()
+        assert not (cache_dir / ".hidden_dir").exists()
+        assert not (cache_dir / ".tmp.deadbeef.orphan.apk").exists()
+
+    def test_sync_pkg_cache_warns_and_continues_when_parent_mkdir_fails(self, tmp_path, caplog):
+        staged_dir = tmp_path / "staged-dl"
+        (staged_dir / "conflict").mkdir(parents=True)
+        (staged_dir / "conflict" / "index.adb").write_bytes(b"idx")
+        (staged_dir / "ok.apk").write_bytes(b"good")
+
+        cache_dir = tmp_path / "pkg-cache"
+        cache_dir.mkdir()
+        # A regular file blocks creating a subdirectory with the same name.
+        (cache_dir / "conflict").write_bytes(b"blocking-file")
+
+        with caplog.at_level("WARNING"):
+            InternalBuilder._sync_pkg_cache(staged_dir, cache_dir)
+
+        assert (cache_dir / "ok.apk").read_bytes() == b"good"
+        assert "Failed to persist cache file" in caplog.text
+
+    def test_sync_pkg_cache_cleans_up_tmp_file_on_interrupt(self, tmp_path):
+        staged_dir = tmp_path / "staged-dl"
+        staged_dir.mkdir()
+        (staged_dir / "pkg.apk").write_bytes(b"payload")
+        cache_dir = tmp_path / "pkg-cache"
+
+        def abort_copy(_src, dst):
+            Path(dst).write_bytes(b"half")
+            raise KeyboardInterrupt
+
+        with (
+            patch("shutil.copy2", side_effect=abort_copy),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            InternalBuilder._sync_pkg_cache(staged_dir, cache_dir)
+
+        assert not (cache_dir / "pkg.apk").exists()
+        assert not list(cache_dir.glob(".tmp.*"))
+
 
 # -- Full run & main ----------------------------------------------------------
 
@@ -300,7 +413,68 @@ class TestInternalBuilderRunAndMain:
         assert "PROFILE=generic" in make_cmd
         assert "PACKAGES=curl" in make_cmd
         assert "EXTRA_IMAGE_NAME=my-tag" in make_cmd
+        assert not any(arg.startswith("DL_DIR=") for arg in make_cmd)
         assert (workspace / "output" / "build.log").exists()
+
+    def test_run_uses_sdk_dl_dir_and_syncs_on_success(self, tmp_path):
+        workspace = tmp_path / "workspace"
+        (workspace / "build" / "sdk-cache").mkdir(parents=True)
+        (workspace / "build" / "sdk-cache" / "tarball.tar.zst").write_bytes(b"archive")
+        pkg_cache = workspace / "build" / "pkg-cache" / "25.12.7-x86-64"
+        pkg_cache.mkdir(parents=True)
+        (pkg_cache / "already.apk").write_bytes(b"cached")
+
+        spec = _make_spec(
+            workspace,
+            mirror="https://openwrt.mirror.garr.it/openwrt",
+            pkg_cache_dir=str(pkg_cache),
+        )
+        builder = InternalBuilder(firmware_output_dir=spec.firmware_dir, workspace_root=workspace)
+
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == "tar":
+                sdk_dir = Path(cmd[cmd.index("-C") + 1])
+                (sdk_dir / "repositories").write_text(
+                    "https://downloads.openwrt.org/releases/25.12.7/packages/x86_64/base/packages.adb\n"
+                )
+            elif cmd[:2] == ["make", "image"]:
+                assert not any(arg.startswith("DL_DIR=") for arg in cmd)
+                sdk_dir = kwargs["cwd"]
+                dl_path = sdk_dir / "dl"
+                assert (dl_path / "already.apk").read_bytes() == b"cached"
+                assert "openwrt.mirror.garr.it/openwrt" in (sdk_dir / "repositories").read_text()
+                (dl_path / "downloaded.apk").write_bytes(b"fresh-pkg")
+
+        with patch("subprocess.run", side_effect=fake_run):
+            builder.run(spec)
+
+        assert (pkg_cache / "downloaded.apk").read_bytes() == b"fresh-pkg"
+
+    def test_run_does_not_sync_pkg_cache_on_make_failure(self, tmp_path):
+        workspace = tmp_path / "workspace"
+        (workspace / "build" / "sdk-cache").mkdir(parents=True)
+        (workspace / "build" / "sdk-cache" / "tarball.tar.zst").write_bytes(b"archive")
+        pkg_cache = workspace / "build" / "pkg-cache" / "25.12.7-x86-64"
+        pkg_cache.mkdir(parents=True)
+        (pkg_cache / "already.apk").write_bytes(b"cached")
+
+        spec = _make_spec(workspace, pkg_cache_dir=str(pkg_cache))
+        builder = InternalBuilder(firmware_output_dir=spec.firmware_dir, workspace_root=workspace)
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:2] == ["make", "image"]:
+                dl_path = kwargs["cwd"] / "dl"
+                (dl_path / "truncated.apk").write_bytes(b"corrupted-partial")
+                raise subprocess.CalledProcessError(returncode=2, cmd=cmd)
+
+        with (
+            patch("subprocess.run", side_effect=fake_run),
+            pytest.raises(subprocess.CalledProcessError),
+        ):
+            builder.run(spec)
+
+        assert (pkg_cache / "already.apk").read_bytes() == b"cached"
+        assert not (pkg_cache / "truncated.apk").exists()
 
     def test_main_returns_1_on_build_failure(self, tmp_path):
         spec_file = tmp_path / "spec.json"

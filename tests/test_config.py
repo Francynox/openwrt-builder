@@ -9,7 +9,13 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from openwrt_builder.config import BuildConfig, extract_url_filename, load_yaml, validate_safe_name
+from openwrt_builder.config import (
+    BuildConfig,
+    extract_url_filename,
+    load_yaml,
+    validate_mirror_url,
+    validate_safe_name,
+)
 
 
 def validate_config(config: dict[str, Any], workspace_root: Path | None = None) -> BuildConfig:
@@ -66,6 +72,42 @@ class TestHelpers:
     def test_extract_url_filename_wrong_extension_rejected(self):
         with pytest.raises(ValueError, match=r"\.apk, \.ipk"):
             extract_url_filename("https://example.com/pkgs/archive.tar.gz")
+
+    def test_validate_mirror_url_normalizes_scheme_host_and_trailing_slash(self):
+        assert (
+            validate_mirror_url("https://openwrt.mirror.garr.it/openwrt/") == "https://openwrt.mirror.garr.it/openwrt"
+        )
+        assert validate_mirror_url("HTTPS://Downloads.OpenWrt.org///") == "https://downloads.openwrt.org"
+        assert validate_mirror_url("https://downloads.openwrt.org:443/") == "https://downloads.openwrt.org"
+        assert (
+            validate_mirror_url("https://mirror.example.com:8443/openwrt/") == "https://mirror.example.com:8443/openwrt"
+        )
+        assert validate_mirror_url("https://[::1]:8443/openwrt/") == "https://[::1]:8443/openwrt"
+        assert validate_mirror_url("https://[::1]:443/openwrt/") == "https://[::1]/openwrt"
+
+    @pytest.mark.parametrize(
+        ("url", "match"),
+        [
+            ("", "must not be empty"),
+            ("   ", "must not be empty"),
+            ("http://openwrt.mirror.garr.it/openwrt", "Insecure HTTP URL not allowed"),
+            ("HTTP://openwrt.mirror.garr.it/openwrt", "Insecure HTTP URL not allowed"),
+            ("ftp://mirror.example.com/openwrt", "valid HTTPS URL"),
+            ("https://:443/openwrt", "valid HTTPS URL"),
+            ("https://user:pass@mirror.example.com/openwrt", "embedded credentials"),
+            ("https://user@mirror.example.com/openwrt", "embedded credentials"),
+            ("https://mirror.example.com/openwrt?foo=bar", "query parameters or fragments"),
+            ("https://mirror.example.com/openwrt#frag", "query parameters or fragments"),
+            ("https://mirror.example.com/openwrt;param=1", "query parameters or fragments"),
+            ("https://mirror.example.com:0/openwrt", "invalid port"),
+            ("https://mirror.example.com:99999/openwrt", "invalid port"),
+            ("https://mirror.example.com/openwrt extra", "must not contain whitespace"),
+            ("https://mirror.example.com/\x00openwrt", "control characters"),
+        ],
+    )
+    def test_validate_mirror_url_rejects_invalid(self, url, match):
+        with pytest.raises(ValueError, match=match):
+            validate_mirror_url(url)
 
 
 # -- Required fields & unknown keys -------------------------------------------
@@ -299,6 +341,15 @@ class TestVersionAndIdentifiers:
         with pytest.raises(ValidationError, match="string_pattern_mismatch"):
             validate_config(sample_minimal_config)
 
+    def test_mirror_valid_and_normalized(self, sample_minimal_config):
+        sample_minimal_config["mirror"] = "https://openwrt.mirror.garr.it/openwrt/"
+        assert validate_config(sample_minimal_config).mirror == "https://openwrt.mirror.garr.it/openwrt"
+
+    def test_mirror_http_rejected(self, sample_minimal_config):
+        sample_minimal_config["mirror"] = "http://openwrt.mirror.garr.it/openwrt"
+        with pytest.raises(ValidationError, match="Insecure HTTP URL not allowed"):
+            validate_config(sample_minimal_config)
+
     @pytest.mark.parametrize("field", ["name", "target", "arch", "image_profile", "image_tag"])
     def test_unsafe_identifier_rejected(self, sample_minimal_config, field):
         sample_minimal_config[field] = "../escape"
@@ -380,7 +431,12 @@ class TestWorkspaceSafetyAndJobSpec:
 
     def test_check_exists_accepts_valid_full_workspace(self, sample_full_config, tmp_workspace):
         bc = BuildConfig.from_dict(sample_full_config, workspace_root=tmp_workspace, check_exists=True)
-        spec = bc.to_job_spec("demo", "sdk.tar.zst", "/app/output/example/demo", "/app/build/extra-packages/example")
+        spec = bc.to_job_spec(
+            "demo",
+            "sdk.tar.zst",
+            "/app/output/example/demo",
+            extra_packages_dir="/app/build/extra-packages/example",
+        )
         assert spec.profile == "demo"
         assert spec.layers == ["layers/example", "layers/demo"]
         assert spec.permissions == [
@@ -415,3 +471,7 @@ class TestWorkspaceSafetyAndJobSpec:
         assert len(pattern_props) == 1
         profile_schema = next(iter(pattern_props.values()))
         assert {"type": "null"} in profile_schema["anyOf"]
+        mirror_schema = schema["properties"]["mirror"]
+        string_variant = next(item for item in mirror_schema["anyOf"] if item.get("type") == "string")
+        assert string_variant["format"] == "uri"
+        assert string_variant["pattern"].startswith("^https://")

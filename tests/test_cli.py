@@ -48,6 +48,17 @@ class TestCli:
         assert (tmp_workspace / "build" / "sdk-cache" / "sdk.tar.zst").exists()
         assert not (tmp_workspace / "output").exists()
 
+    def test_clean_selective_pkg_cache_keeps_sdk_and_output(self, tmp_workspace):
+        (tmp_workspace / "build" / "sdk-cache" / "sdk.tar.zst").write_text("sdk")
+        pkg_dir = tmp_workspace / "build" / "pkg-cache" / "25.12.5-x86-64"
+        pkg_dir.mkdir(parents=True)
+        (pkg_dir / "curl.apk").write_bytes(b"pkg")
+        (tmp_workspace / "output" / "fw.bin").write_text("fw")
+        assert main(["--workspace", str(tmp_workspace), "clean", "--pkg-cache"]) == 0
+        assert not (tmp_workspace / "build" / "pkg-cache").exists()
+        assert (tmp_workspace / "build" / "sdk-cache" / "sdk.tar.zst").exists()
+        assert (tmp_workspace / "output" / "fw.bin").exists()
+
     def test_schema_outputs_valid_json_to_stdout(self, capsys):
         assert main(["schema"]) == 0
         parsed = json.loads(capsys.readouterr().out)
@@ -70,6 +81,55 @@ class TestCli:
             "target: x86\narch: '64'\nimage_profile: generic\nlayers:\n  - layers/example\nprofiles:\n  demo:\n"
         )
         assert main(["--workspace", str(tmp_workspace), "build", "--config", str(cfg), "--dry-run"]) == 0
+
+    def test_build_passes_mirror_and_no_cache_flags(self, tmp_workspace):
+        cfg = tmp_workspace / "configs" / "ok.yaml"
+        cfg.write_text("target: x86\narch: '64'\nimage_profile: generic\nprofiles:\n  demo:\n")
+        with patch("openwrt_builder.cli.HostBuilder.build") as mock_build:
+            assert (
+                main(
+                    [
+                        "--workspace",
+                        str(tmp_workspace),
+                        "build",
+                        "--config",
+                        str(cfg),
+                        "--mirror",
+                        "https://openwrt.mirror.garr.it/openwrt",
+                        "--no-cache",
+                    ]
+                )
+                == 0
+            )
+            mock_build.assert_called_once_with(
+                str(cfg),
+                None,
+                dry_run=False,
+                parallel=False,
+                verify=True,
+                jobs=None,
+                mirror="https://openwrt.mirror.garr.it/openwrt",
+                use_cache=False,
+            )
+
+    def test_build_invalid_mirror_returns_1(self, tmp_workspace):
+        cfg = tmp_workspace / "configs" / "ok.yaml"
+        cfg.write_text("target: x86\narch: '64'\nimage_profile: generic\nprofiles:\n  demo:\n")
+        assert (
+            main(
+                [
+                    "--workspace",
+                    str(tmp_workspace),
+                    "build",
+                    "--config",
+                    str(cfg),
+                    "--mirror",
+                    "http://insecure.example.com/openwrt",
+                    "--dry-run",
+                ]
+            )
+            == 1
+        )
 
     def test_called_process_error_handles_string_and_list_cmd(self, tmp_workspace):
         with (

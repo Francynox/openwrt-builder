@@ -21,6 +21,13 @@ image_profile: generic
 #   - "snapshot" — uses the latest development snapshot (re-downloaded each build)
 version: "25.12.5"
 
+# Optional HTTPS mirror base URL for downloading the ImageBuilder SDK and packages.
+# Defaults to https://downloads.openwrt.org. Can also be overridden via --mirror.
+# Note: SDK sha256sums are always verified against official downloads.openwrt.org
+# (pass --no-verify to bypass verification if upstream is unreachable).
+# Example: https://openwrt.mirror.garr.it/openwrt
+# mirror: https://openwrt.mirror.garr.it/openwrt
+
 # Optional tag appended to output firmware filenames.
 # Useful for distinguishing custom builds.
 image_tag: my-custom-build

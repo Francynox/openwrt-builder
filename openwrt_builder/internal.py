@@ -7,18 +7,26 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Generator
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_MIRROR = "https://downloads.openwrt.org"
 EXTRA_PACKAGE_SUFFIXES = (".apk", ".ipk")
 SDK_CACHE_RELPATH = Path("build") / "sdk-cache"
+PKG_CACHE_RELPATH = Path("build") / "pkg-cache"
+REPOSITORY_FILES = ("repositories", "repositories.conf")
+_CACHE_LOCK_FILENAME = ".lock"
+_CACHE_TMP_PREFIX = ".tmp."
 
 
 class BuildError(Exception):
@@ -38,6 +46,8 @@ class BuildSpec:
     firmware_dir: str
     image_tag: str | None = None
     extra_packages_dir: str | None = None
+    mirror: str | None = None
+    pkg_cache_dir: str | None = None
     packages: list[str] = field(default_factory=list)
     layers: list[str] = field(default_factory=list)
     permissions: list[dict[str, str]] = field(default_factory=list)
@@ -262,6 +272,128 @@ class InternalBuilder:
             content = _set_kconfig_int(content, "CONFIG_TARGET_ROOTFS_PARTSIZE", int(partition_size["root"]))
         config_file.write_text(content, encoding="utf-8")
 
+    @staticmethod
+    def apply_mirror(mirror: str | None, sdk_dir: Path) -> None:
+        if not mirror:
+            return
+        normalized = mirror.rstrip("/")
+        if normalized == DEFAULT_MIRROR:
+            return
+
+        rewritten = False
+        for filename in REPOSITORY_FILES:
+            repo_file = sdk_dir / filename
+            if not repo_file.is_file():
+                continue
+            content = repo_file.read_text(encoding="utf-8")
+            updated = content.replace(f"{DEFAULT_MIRROR}/", f"{normalized}/")
+            if updated != content:
+                logger.info(f"Rewriting repository URLs in {filename} to mirror: {normalized}")
+                repo_file.write_text(updated, encoding="utf-8")
+                rewritten = True
+
+        if not rewritten:
+            logger.warning(
+                f"Mirror '{normalized}' configured, but no '{DEFAULT_MIRROR}/' URLs were found in "
+                f"{', '.join(REPOSITORY_FILES)}; packages may still download from upstream."
+            )
+
+    @staticmethod
+    @contextmanager
+    def _cache_lock(cache_dir: Path, *, shared: bool = False) -> Generator[None, None, None]:
+        import fcntl
+
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = cache_dir / _CACHE_LOCK_FILENAME
+        lock_mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        with open(lock_path, "a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), lock_mode)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    @staticmethod
+    def _is_ignored_cache_relpath(rel: Path) -> bool:
+        return any(part.startswith(".") for part in rel.parts) or rel.name.endswith(".part")
+
+    @staticmethod
+    def _cleanup_stale_cache_temps(cache_dir: Path) -> None:
+        for tmp_file in cache_dir.rglob(f"{_CACHE_TMP_PREFIX}*"):
+            if tmp_file.is_file() and not tmp_file.is_symlink():
+                with suppress(OSError):
+                    tmp_file.unlink(missing_ok=True)
+
+    @classmethod
+    def _stage_pkg_cache(cls, cache_dir: Path, staged_dl_dir: Path) -> None:
+        staged_dl_dir.mkdir(parents=True, exist_ok=True)
+        if not cache_dir.is_dir():
+            return
+
+        copied = 0
+        with cls._cache_lock(cache_dir, shared=True):
+            for src in cache_dir.rglob("*"):
+                if not src.is_file() or src.is_symlink():
+                    continue
+                rel = src.relative_to(cache_dir)
+                if cls._is_ignored_cache_relpath(rel):
+                    continue
+                dst = staged_dl_dir / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                copied += 1
+
+        if copied:
+            logger.info(f"Staged {copied} cached package/index file(s) from {cache_dir}")
+
+    @classmethod
+    def _sync_pkg_cache(cls, staged_dl_dir: Path, cache_dir: Path) -> None:
+        if not staged_dl_dir.is_dir():
+            return
+
+        synced = 0
+        with cls._cache_lock(cache_dir):
+            cls._cleanup_stale_cache_temps(cache_dir)
+            for src in staged_dl_dir.rglob("*"):
+                if not src.is_file() or src.is_symlink():
+                    continue
+                rel = src.relative_to(staged_dl_dir)
+                if cls._is_ignored_cache_relpath(rel):
+                    continue
+                try:
+                    src_stat = src.stat()
+                except OSError:
+                    continue
+                if src_stat.st_size == 0:
+                    continue
+
+                dst = cache_dir / rel
+                if dst.is_file():
+                    try:
+                        dst_stat = dst.stat()
+                        if dst_stat.st_size == src_stat.st_size and int(dst_stat.st_mtime) == int(src_stat.st_mtime):
+                            continue
+                    except OSError:
+                        pass
+
+                tmp_dst = dst.with_name(f"{_CACHE_TMP_PREFIX}{secrets.token_hex(6)}.{dst.name}")
+                try:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, tmp_dst)
+                    os.replace(tmp_dst, dst)
+                    synced += 1
+                except OSError as e:
+                    with suppress(OSError):
+                        tmp_dst.unlink(missing_ok=True)
+                    logger.warning(f"Failed to persist cache file {rel}: {e}")
+                except BaseException:
+                    with suppress(OSError):
+                        tmp_dst.unlink(missing_ok=True)
+                    raise
+
+        if synced:
+            logger.info(f"Persisted {synced} new/updated file(s) to package cache {cache_dir}")
+
     def _compile_image(self, sdk_dir: Path, inject_dir: Path, spec: BuildSpec) -> None:
         packages_str = " ".join(spec.packages)
         logger.info(f"Starting make image compilation for profile target: {spec.image_profile}")
@@ -295,7 +427,18 @@ class InternalBuilder:
             self.normalize_line_endings(inject_dir)
             self.enforce_permissions(inject_dir, spec.permissions)
             self.apply_patches(spec.partition_size, sdk_dir)
-            self._compile_image(sdk_dir, inject_dir, spec)
+            self.apply_mirror(spec.mirror, sdk_dir)
+
+            if spec.pkg_cache_dir:
+                cache_dir = Path(spec.pkg_cache_dir)
+                # OpenWrt ImageBuilder's `image` target unsets MAKEFLAGS without forwarding
+                # DL_DIR, so rules.mk always resolves DL_DIR to $(TOPDIR)/dl.
+                sdk_dl_dir = sdk_dir / "dl"
+                self._stage_pkg_cache(cache_dir, sdk_dl_dir)
+                self._compile_image(sdk_dir, inject_dir, spec)
+                self._sync_pkg_cache(sdk_dl_dir, cache_dir)
+            else:
+                self._compile_image(sdk_dir, inject_dir, spec)
 
         if spec.qemu:
             self.convert_vm(self.firmware_output_dir, "qcow2")

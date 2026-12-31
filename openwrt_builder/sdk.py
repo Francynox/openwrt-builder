@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
 
@@ -12,12 +13,18 @@ from rich.console import Console
 from rich.progress import BarColumn, DownloadColumn, Progress, TextColumn, TimeRemainingColumn, TransferSpeedColumn
 from urllib3.util import Retry
 
-from openwrt_builder.config import validate_safe_name
-from openwrt_builder.internal import SDK_CACHE_RELPATH
+from openwrt_builder.config import validate_mirror_url, validate_safe_name
+from openwrt_builder.internal import DEFAULT_MIRROR, SDK_CACHE_RELPATH
 
 logger = logging.getLogger(__name__)
 
 SDK_EXTENSIONS = ("tar.zst", "tar.xz")
+
+
+@dataclass(frozen=True)
+class FetchedSdk:
+    tarball_name: str
+    version: str
 
 
 class SdkManager:
@@ -129,17 +136,30 @@ class SdkManager:
         except Exception as e:
             raise RuntimeError(f"Failed to fetch latest OpenWrt version from upstream: {e}") from e
 
-    def _resolve_url_and_prefix(self, version: str, target: str, arch: str) -> tuple[str, str, str]:
+    @staticmethod
+    def _build_base_url(mirror_base: str, resolved_version: str, target: str, arch: str) -> str:
+        return (
+            f"{mirror_base}/snapshots/targets/{target}/{arch}"
+            if resolved_version == "snapshot"
+            else f"{mirror_base}/releases/{resolved_version}/targets/{target}/{arch}"
+        )
+
+    def _resolve_url_and_prefix(
+        self,
+        version: str,
+        target: str,
+        arch: str,
+        *,
+        mirror: str = DEFAULT_MIRROR,
+    ) -> tuple[str, str, str, str]:
         validate_safe_name(target, "target")
         validate_safe_name(arch, "arch")
+        mirror_base = validate_mirror_url(mirror)
         resolved_version = self.get_latest_version() if version == "latest" else version
-        base_url = (
-            f"https://downloads.openwrt.org/snapshots/targets/{target}/{arch}"
-            if resolved_version == "snapshot"
-            else f"https://downloads.openwrt.org/releases/{resolved_version}/targets/{target}/{arch}"
-        )
+        base_url = self._build_base_url(mirror_base, resolved_version, target, arch)
+        upstream_base_url = self._build_base_url(DEFAULT_MIRROR, resolved_version, target, arch)
         filename_prefix = f"openwrt-imagebuilder-{resolved_version}-{target}-{arch}.Linux-x86_64"
-        return resolved_version, base_url, filename_prefix
+        return resolved_version, base_url, upstream_base_url, filename_prefix
 
     def _find_cached_sdk(
         self,
@@ -186,24 +206,34 @@ class SdkManager:
 
         raise RuntimeError(f"Could not locate active ImageBuilder archive at {base_url}")
 
-    def fetch_sdk(self, version: str, target: str, arch: str, *, verify: bool = True) -> str:
+    def fetch_sdk(
+        self,
+        version: str,
+        target: str,
+        arch: str,
+        *,
+        verify: bool = True,
+        mirror: str = DEFAULT_MIRROR,
+    ) -> FetchedSdk:
         """Resolves extension and downloads the ImageBuilder archive exactly once on the host."""
-        resolved_version, base_url, filename_prefix = self._resolve_url_and_prefix(version, target, arch)
+        resolved_version, base_url, upstream_base_url, filename_prefix = self._resolve_url_and_prefix(
+            version, target, arch, mirror=mirror
+        )
         self.sdk_cache_dir.mkdir(parents=True, exist_ok=True)
 
         checksums: dict[str, str] | None = None
         if verify:
-            checksums = self.fetch_checksums(base_url)
+            checksums = self.fetch_checksums(upstream_base_url)
             if checksums is None:
                 raise RuntimeError(
-                    f"Could not fetch remote sha256sums from {base_url}. "
+                    f"Could not fetch upstream sha256sums from {upstream_base_url}. "
                     "Re-run with --no-verify to skip verification or use a cached SDK offline."
                 )
 
         if resolved_version != "snapshot":
             cached = self._find_cached_sdk(filename_prefix, checksums)
             if cached is not None:
-                return cached
+                return FetchedSdk(tarball_name=cached, version=resolved_version)
 
         chosen_ext = self._resolve_active_extension(base_url, filename_prefix, checksums)
         tarball_name = f"{filename_prefix}.{chosen_ext}"
@@ -225,4 +255,4 @@ class SdkManager:
         if expected_hash is not None:
             self.verify_checksum(filepath, expected_hash)
 
-        return tarball_name
+        return FetchedSdk(tarball_name=tarball_name, version=resolved_version)

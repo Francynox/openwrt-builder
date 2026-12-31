@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import requests
 
-from openwrt_builder.sdk import SdkManager
+from openwrt_builder.sdk import FetchedSdk, SdkManager
 
 # -- verify_checksum ---------------------------------------------------------
 
@@ -118,7 +118,10 @@ class TestFetchSdk:
         ):
             result = manager.fetch_sdk("25.12.5", "x86", "64", verify=False)
 
-        assert result == "openwrt-imagebuilder-25.12.5-x86-64.Linux-x86_64.tar.zst"
+        assert result == FetchedSdk(
+            tarball_name="openwrt-imagebuilder-25.12.5-x86-64.Linux-x86_64.tar.zst",
+            version="25.12.5",
+        )
         mock_dl.assert_called_once()
         assert "releases/25.12.5" in mock_dl.call_args[0][0]
 
@@ -133,6 +136,85 @@ class TestFetchSdk:
             manager.fetch_sdk("snapshot", "x86", "64", verify=False)
 
         assert "snapshots/targets" in mock_dl.call_args[0][0]
+
+    def test_url_construction_custom_mirror(self, tmp_workspace):
+        manager = SdkManager(workspace_root=tmp_workspace)
+
+        with (
+            patch.object(manager, "download_file") as mock_dl,
+            patch.object(manager, "fetch_checksums", return_value={}),
+            patch("requests.Session.head", return_value=self._mock_head_success()),
+        ):
+            manager.fetch_sdk(
+                "25.12.7",
+                "x86",
+                "64",
+                verify=False,
+                mirror="https://openwrt.mirror.garr.it/openwrt/",
+            )
+
+        assert mock_dl.call_args[0][0] == (
+            "https://openwrt.mirror.garr.it/openwrt/releases/25.12.7/targets/x86/64/"
+            "openwrt-imagebuilder-25.12.7-x86-64.Linux-x86_64.tar.zst"
+        )
+
+    def test_custom_mirror_verifies_against_upstream_checksums(self, tmp_workspace):
+        manager = SdkManager(workspace_root=tmp_workspace)
+        tarball = "openwrt-imagebuilder-25.12.7-x86-64.Linux-x86_64.tar.zst"
+
+        with (
+            patch.object(manager, "download_file") as mock_dl,
+            patch.object(manager, "fetch_checksums", return_value={tarball: "abc123"}) as mock_cs,
+            patch.object(manager, "verify_checksum") as mock_verify,
+        ):
+            manager.fetch_sdk(
+                "25.12.7",
+                "x86",
+                "64",
+                verify=True,
+                mirror="https://openwrt.mirror.garr.it/openwrt/",
+            )
+
+        mock_cs.assert_called_once_with("https://downloads.openwrt.org/releases/25.12.7/targets/x86/64")
+        assert mock_dl.call_args[0][0] == (
+            "https://openwrt.mirror.garr.it/openwrt/releases/25.12.7/targets/x86/64/"
+            "openwrt-imagebuilder-25.12.7-x86-64.Linux-x86_64.tar.zst"
+        )
+        mock_verify.assert_called_once()
+
+    def test_custom_mirror_fails_when_upstream_checksums_unreachable(self, tmp_workspace):
+        manager = SdkManager(workspace_root=tmp_workspace)
+
+        with (
+            patch.object(manager, "download_file") as mock_dl,
+            patch.object(manager, "fetch_checksums", return_value=None) as mock_cs,
+            pytest.raises(RuntimeError, match="Could not fetch upstream sha256sums"),
+        ):
+            manager.fetch_sdk(
+                "25.12.7",
+                "x86",
+                "64",
+                verify=True,
+                mirror="https://openwrt.mirror.garr.it/openwrt",
+            )
+
+        mock_cs.assert_called_once_with("https://downloads.openwrt.org/releases/25.12.7/targets/x86/64")
+        mock_dl.assert_not_called()
+
+    def test_latest_version_returns_resolved_version(self, tmp_workspace):
+        manager = SdkManager(workspace_root=tmp_workspace)
+
+        with (
+            patch.object(manager, "get_latest_version", return_value="25.12.7"),
+            patch.object(manager, "download_file"),
+            patch("requests.Session.head", return_value=self._mock_head_success()),
+        ):
+            result = manager.fetch_sdk("latest", "x86", "64", verify=False)
+
+        assert result == FetchedSdk(
+            tarball_name="openwrt-imagebuilder-25.12.7-x86-64.Linux-x86_64.tar.zst",
+            version="25.12.7",
+        )
 
     def test_invalid_target_rejected(self, tmp_workspace):
         manager = SdkManager(workspace_root=tmp_workspace)
@@ -159,7 +241,7 @@ class TestFetchSdk:
             result = manager.fetch_sdk("25.12.5", "x86", "64")
 
         mock_dl.assert_not_called()
-        assert result == cached_file.name
+        assert result == FetchedSdk(tarball_name=cached_file.name, version="25.12.5")
 
     def test_cached_sdk_preserved_when_checksums_unreachable(self, tmp_workspace):
         manager = SdkManager(workspace_root=tmp_workspace)
@@ -170,7 +252,7 @@ class TestFetchSdk:
         with (
             patch.object(manager, "download_file") as mock_dl,
             patch.object(manager, "fetch_checksums", return_value=None),
-            pytest.raises(RuntimeError, match="Could not fetch remote sha256sums"),
+            pytest.raises(RuntimeError, match="Could not fetch upstream sha256sums"),
         ):
             manager.fetch_sdk("25.12.5", "x86", "64", verify=True)
 
@@ -190,7 +272,7 @@ class TestFetchSdk:
         ):
             result = manager.fetch_sdk("25.12.5", "x86", "64", verify=False)
 
-        assert result == cached_file.name
+        assert result == FetchedSdk(tarball_name=cached_file.name, version="25.12.5")
         mock_dl.assert_not_called()
         mock_cs.assert_not_called()
 
@@ -212,7 +294,7 @@ class TestFetchSdk:
             result = manager.fetch_sdk("25.12.5", "x86", "64")
 
         mock_dl.assert_called_once()
-        assert result == cached_file.name
+        assert result == FetchedSdk(tarball_name=cached_file.name, version="25.12.5")
         assert cached_file.read_bytes() == b"fresh content"
 
     def test_snapshot_always_redownloads(self, tmp_workspace):
@@ -251,7 +333,7 @@ class TestFetchSdk:
         with (
             patch.object(manager, "download_file") as mock_dl,
             patch.object(manager, "fetch_checksums", return_value=None),
-            pytest.raises(RuntimeError, match="Could not fetch remote sha256sums"),
+            pytest.raises(RuntimeError, match="Could not fetch upstream sha256sums"),
         ):
             manager.fetch_sdk("25.12.5", "x86", "64", verify=True)
 

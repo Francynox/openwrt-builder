@@ -11,7 +11,7 @@ Define your firmware configuration in YAML, and the builder handles SDK download
 - **YAML-driven configuration** — declarative firmware profiles with strict Pydantic validation and JSON Schema export
 - **Layer merging system** — overlay-style filesystem layers applied globally and per-profile
 - **Parallel builds** — build multiple profiles concurrently with `--parallel` or `--jobs` / `-j`
-- **SDK caching & validation** — downloads once, verifies integrity via SHA256
+- **SDK & package caching** — caches both the verified ImageBuilder SDK and downloaded packages (`build/pkg-cache/`) across builds, with optional `--mirror` override
 - **Extra packages** — inject local `.ipk`/`.apk` files or download URLs
 - **Partition sizing & QEMU** — customize disk layouts and auto-generate VM images (x86)
 
@@ -76,13 +76,13 @@ python -m openwrt_builder --help
 
 ```bash
 # Build all profiles (or a single one with --profile)
-openwrt-builder build --config configs/example.yaml [--profile demo] [--parallel | -j 2] [--dry-run] [--no-verify]
+openwrt-builder build --config configs/example.yaml [--profile demo] [--parallel | -j 2] [--dry-run] [--no-verify] [--mirror URL] [--no-cache]
 
 # Validate YAML schema, layers, local extra packages, and permission targets
 openwrt-builder check --config configs/example.yaml
 
-# Remove build cache and output (or selectively with --output / --cache)
-openwrt-builder clean [--output] [--cache]
+# Remove build cache and output (or selectively with --output / --cache / --pkg-cache)
+openwrt-builder clean [--output] [--cache] [--pkg-cache]
 
 # Export JSON Schema for editor autocomplete/validation (e.g. yaml-language-server)
 openwrt-builder schema [-o openwrt-builder.schema.json]

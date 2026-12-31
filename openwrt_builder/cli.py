@@ -16,7 +16,7 @@ from rich.logging import RichHandler
 
 from openwrt_builder.config import BuildConfig
 from openwrt_builder.host import HostBuilder
-from openwrt_builder.internal import BuildError
+from openwrt_builder.internal import DEFAULT_MIRROR, BuildError
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +28,7 @@ def _get_version() -> str:
         return "unknown"
 
 
-def _configure_logging(verbose: bool, quiet: bool, console: Console) -> None:
+def _configure_logging(*, verbose: bool, quiet: bool, console: Console) -> None:
     level = logging.INFO
     if quiet:
         level = logging.WARNING
@@ -91,13 +91,32 @@ def build_parser() -> argparse.ArgumentParser:
     build_cmd.add_argument(
         "--no-verify", action="store_true", help="Skip SHA256 checksum verification of SDK downloads"
     )
+    build_cmd.add_argument(
+        "--mirror",
+        default=None,
+        help=f"OpenWrt HTTPS mirror base URL (overrides config 'mirror'; defaults to {DEFAULT_MIRROR})",
+    )
+    build_cmd.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Disable persistent package download cache for this build",
+    )
 
     check_cmd = subparsers.add_parser("check")
     check_cmd.add_argument("--config", required=True, help="Path to config YAML file")
 
     clean_cmd = subparsers.add_parser("clean")
     clean_cmd.add_argument("--output", action="store_true", help="Remove only firmware output directory (keep cache)")
-    clean_cmd.add_argument("--cache", action="store_true", help="Remove only build/SDK cache directory (keep output)")
+    clean_cmd.add_argument(
+        "--cache",
+        action="store_true",
+        help="Remove only build cache directory (SDK, packages, extra packages; keep output)",
+    )
+    clean_cmd.add_argument(
+        "--pkg-cache",
+        action="store_true",
+        help="Remove only persistent package download cache (keep SDK cache and output)",
+    )
 
     schema_cmd = subparsers.add_parser("schema", help="Export JSON Schema for YAML configuration files")
     schema_cmd.add_argument("--output", "-o", help="Write schema to file instead of stdout")
@@ -125,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with HostBuilder(workspace_root=args.workspace, console=console) as builder:
             if args.command == "clean":
-                builder.clean(output=args.output, cache=args.cache)
+                builder.clean(output=args.output, cache=args.cache, pkg_cache=args.pkg_cache)
             elif args.command == "check":
                 builder.check(args.config)
             elif args.command == "build":
@@ -136,6 +155,8 @@ def main(argv: list[str] | None = None) -> int:
                     parallel=args.parallel,
                     verify=not args.no_verify,
                     jobs=args.jobs,
+                    mirror=args.mirror,
+                    use_cache=not args.no_cache,
                 )
     except KeyboardInterrupt:
         logger.warning("Build interrupted by user")
